@@ -5,6 +5,7 @@ import re
 import logging
 import subprocess
 from datetime import datetime
+import mmc_observer
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
 from generate_dataset import *
@@ -36,7 +37,17 @@ def parse_arguments():
     parser.add_argument("--length_std", type=float, default=None, help="gaussian std for variable length")
     parser.add_argument("--length_min", type=int, default=None, help="min length for uniform range or gaussian clip")
     parser.add_argument("--length_max", type=int, default=None, help="max length for uniform range or gaussian clip")
-    return parser.parse_args()
+    parser.add_argument('--observe_mmc', action='store_true',
+                        help='Observe formal-window MMC GET media counters; not token/request ratios')
+    parser.add_argument('--mmc_meta_config', default=os.environ.get('MMC_META_CONFIG_PATH'),
+                        help='Actual MMC meta.conf containing the metrics URL')
+    args = parser.parse_args()
+    if args.observe_mmc:
+        if not args.mmc_meta_config:
+            parser.error('MMC observation requires --mmc_meta_config or MMC_META_CONFIG_PATH')
+        if args.dataset_type != 'prefix_cache' or not args.prefix_test or args.test_accuracy:
+            parser.error('MMC observation requires prefix_cache and prefix_test, without accuracy mode')
+    return args
 
 def symlink_force(target, link_name):
     logging.info(f"make symlink: {link_name} ==> {target}")
@@ -89,9 +100,9 @@ def create_gsm8k_dataset(dataset_type, input_len, data_num, model_path, dataset_
 
 def generate_aisbench_command(DEFAULT_PERFORMANCE_TEST):
     if test_accuracy:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {OUTPUT_DIR} --dump-eval-details"
+        ais_bench_cmd = f"set -o pipefail; ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --work-dir {OUTPUT_DIR} --dump-eval-details"
     else:
-        ais_bench_cmd = f"ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
+        ais_bench_cmd = f"set -o pipefail; ais_bench --models vllm_api_chat_temp --datasets gsm8k_gen_0_shot_cot_str_perf --mode perf --summarizer {DEFAULT_PERFORMANCE_TEST} --work-dir {OUTPUT_DIR} --debug --num-warmups 0 2>&1 | tee -a aisbench.log | tee -a aisbench_all.log"
     return ais_bench_cmd
 
 def generate_test_dataset(src_file, dst_dir):
@@ -276,6 +287,7 @@ def cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tok
     except OSError as error:
         logging.error(f"Failed to write prefix cache information to log files: {error}")
 
+
 def setup_logging():
     """配置 Python logging：同时输出到控制台、aisbench.log 和 aisbench_all.log"""
     logger = logging.getLogger()
@@ -303,6 +315,8 @@ def setup_logging():
 
 if __name__ == '__main__':
     args = parse_arguments()
+    # Parse configuration only; sample counters around the formal AISBench phase.
+    observer_url = mmc_observer.metrics_url(args.mmc_meta_config) if args.observe_mmc else None
     input_len = args.input_len
     output_len = args.output_len
     data_num = args.data_num
@@ -408,13 +422,13 @@ if __name__ == '__main__':
         logging.info("train dataset not exist. creating.")
         file = open(train_dataset, 'w')
         file.close()
-        logging.info("train dataset created.")    
-    
+        logging.info("train dataset created.")
+
     # 生成 aisbench 命令
     ais_bench_cmd = generate_aisbench_command(DEFAULT_PERFORMANCE_TEST)
     logging.info(f"test start, use command: {ais_bench_cmd}")
-    
-    # 执行命令    
+
+    # 执行命令
     if dataset_type == "prefix_cache":
         # 前缀数据集测试
         if prefix_test:
@@ -423,7 +437,7 @@ if __name__ == '__main__':
             else:
                 pod_info = POD_INFO
             logging.info(f"pod_info: {pod_info}")
-            
+
             logging.info(f"[开始] 前缀数据集测试")
             # 前缀测试: request rate 固定为 0
             warmup_concurrency = prefix_num if dp == 1 else dp
@@ -433,34 +447,51 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            subprocess.run(ais_bench_cmd, shell=True, executable="/bin/bash", check=True)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
             cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external,query_tokens_new,
                                 query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
+
             # 保存前缀测试结果
             save_result(0, npu_num, repeat_rate)
             logging.info(f"[开始] 全量数据集测试")
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
-            
+
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            observation_result = None
+            observation_before = mmc_observer.snapshot(observer_url) if observer_url else None
+            if observation_before:
+                logging.info('MMC formal window begin: %s', observation_before['time'])
+            try:
+                subprocess.run(ais_bench_cmd, shell=True, executable="/bin/bash", check=True)
+            finally:
+                if observation_before:
+                    try:
+                        observation_after = mmc_observer.snapshot(observer_url)
+                        observation_result = mmc_observer.compare(observation_before, observation_after)
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                        observation_result = {'status': f'observation unavailable: {exc}',
+                                              'window': [observation_before['time'], 'unavailable']}
+                    if sys.exc_info()[0] is not None:
+                        logging.info('\n%s', mmc_observer.format_observation(observation_result))
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
-            
+
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
             cal_prefix_hit_info(query_tokens, query_tokens_external, hit_tokens, hit_tokens_external, query_tokens_new,
                                 query_tokens_external_new, hit_tokens_new, hit_tokens_external_new)
-            
+            if observation_result is not None:
+                logging.info('\n%s', mmc_observer.format_observation(observation_result))
+
         else:
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            subprocess.run(ais_bench_cmd, shell=True, executable="/bin/bash", check=True)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -470,11 +501,11 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                subprocess.run(ais_bench_cmd, shell=True, executable="/bin/bash", check=True)
         else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            subprocess.run(ais_bench_cmd, shell=True, executable="/bin/bash", check=True)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
-    
+
     # 保存结果
     save_result(request_rate, npu_num, repeat_rate)
