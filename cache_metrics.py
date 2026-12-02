@@ -97,7 +97,7 @@ def detect_scene(s):
     if q == 0 and g == 0:
         return "无请求"
     if q > 0 and g == 0:
-    
+
         return "layerwise(query)"
     if g > 0 and q == 0:
         return "非layerwise(exist+get)"
@@ -468,5 +468,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-
- 
