@@ -7,6 +7,7 @@ import subprocess
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from config import *
+from cache_round import observe_run
 from generate_dataset import *
 from save_file import get_data, save_csv, save_log
 from cal_prefix_hit_rate import *
@@ -15,6 +16,8 @@ logging.getLogger().setLevel(logging.INFO)
 
 def parse_arguments():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--pool-metrics', help='MemCache /metrics URL; enable per-stage cache observation')
+    parser.add_argument('--vllm-metrics', action='append', help='vLLM /metrics URL; repeat for multiple P endpoints')
     parser.add_argument('--input_len', type=int, default=3500, help="input token length")
     parser.add_argument("--output_len", type=str, default="1500", help="output token length")
     parser.add_argument("--data_num", type=int, default=8192, help="dataset number")
@@ -433,7 +436,10 @@ if __name__ == '__main__':
             # 命中率计算
             query_tokens, query_tokens_external, hit_tokens, hit_tokens_external = get_pod_metrics_info(pod_info)
 
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            observe_run(ais_bench_cmd, args.pool_metrics,
+                           args.vllm_metrics or ['http://' + endpoint + '/metrics'
+                                                for endpoint in (POD_INFO or [HOST_IP + ':' + HOST_PORT])],
+                           'warmup', OUTPUT_DIR)
             logging.info(f"[完成] 前缀数据集测试完成，结果保存在aisbench_result.csv")
 
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -449,7 +455,10 @@ if __name__ == '__main__':
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
             # 执行测试命令
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            observe_run(ais_bench_cmd, args.pool_metrics,
+                           args.vllm_metrics or ['http://' + endpoint + '/metrics'
+                                                for endpoint in (POD_INFO or [HOST_IP + ':' + HOST_PORT])],
+                           'measurement', OUTPUT_DIR)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
             
             query_tokens_new, query_tokens_external_new, hit_tokens_new, hit_tokens_external_new = get_pod_metrics_info(pod_info)
@@ -460,7 +469,10 @@ if __name__ == '__main__':
             logging.info(f"[开始] 全量数据集测试")
             modify_aisbench_api(concurrency,str(output_len))
             dst_file = generate_test_dataset(src_file_data, dst_dir)
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            observe_run(ais_bench_cmd, args.pool_metrics,
+                           args.vllm_metrics or ['http://' + endpoint + '/metrics'
+                                                for endpoint in (POD_INFO or [HOST_IP + ':' + HOST_PORT])],
+                           'measurement', OUTPUT_DIR)
             logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     else:
@@ -470,9 +482,15 @@ if __name__ == '__main__':
         if test_times > 1:
             for test_time in range(test_times):
                 logging.info(f"Execution rounds: {test_time + 1}")
-                subprocess.run(ais_bench_cmd, shell=True, check=True)
+                observe_run(ais_bench_cmd, args.pool_metrics,
+                           args.vllm_metrics or ['http://' + endpoint + '/metrics'
+                                                for endpoint in (POD_INFO or [HOST_IP + ':' + HOST_PORT])],
+                           'measurement', OUTPUT_DIR)
         else:
-            subprocess.run(ais_bench_cmd, shell=True, check=True)
+            observe_run(ais_bench_cmd, args.pool_metrics,
+                           args.vllm_metrics or ['http://' + endpoint + '/metrics'
+                                                for endpoint in (POD_INFO or [HOST_IP + ':' + HOST_PORT])],
+                           'measurement', OUTPUT_DIR)
         logging.info(f"[完成] 全量数据集测试完成，结果保存在aisbench_result.csv")
 
     

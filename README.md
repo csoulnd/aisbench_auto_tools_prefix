@@ -245,3 +245,29 @@ b. 发送curl命令
 curl -s http://{ip_address}:{port}/metrics | grep prefix
 ```
 正常情况返回vllm:prefix_cache_queries和vllm:prefix_cache_hits信息
+
+## 按轮采集 DRAM/SSD 命中统计
+
+在原压测命令后追加：
+
+```bash
+--pool-metrics http://POOL_HOST:PORT/metrics --vllm-metrics http://P_HOST:PORT/metrics
+```
+
+需要 requests 依赖。多个 P 端点可重复指定 --vllm-metrics，省略时使用 config.py
+中的 POD_INFO，未配置时使用 HOST_IP/HOST_PORT。未指定 --pool-metrics 时保持原压测入口。
+
+每次 AISBench 调用前后采样。前缀预热与正式测试分别保存于
+OUTPUT_DIR/cache_metrics/<时间>-warmup 和 <时间>-measurement。
+before.json、after.json 保存原始指标，summary.json 保存计数增量、命令退出码与异常序列。
+统计表同时输出到控制台和压测日志。
+
+dram_share、ssd_share 使用 memcache_get_hits_dram_total 与 memcache_get_hits_ssd_total
+的增量计算，分母为两者之和，0.75 表示 75%。这些计数是 get 命中次数，vLLM
+external_prefix_cache_hits_total 的单位是 token，两者不能直接相加或比较。
+缺失计数、零读取、计数器回退或压测命令失败时比例为 null。
+layerwise query/GVA 读取可能未被 get 指标覆盖，rewarm 不换算为 SSD 命中。
+同一端点的其他请求会计入采样窗口，应避免混入其他压测流量。
+采集失败会报错；结束采集失败时将原因写入 error.txt。
+
+cache_metrics.py 仍可独立运行，使用 --pool、--vllm 指定地址，--window 指定采样秒数。
